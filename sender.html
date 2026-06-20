@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>แชร์จอของฉัน</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: system-ui, sans-serif; background: #0f0f0f; color: #fff; min-height: 100vh; display: flex; flex-direction: column; align-items: center; padding: 2rem 1rem; }
+  h1 { font-size: 1.4rem; font-weight: 500; margin-bottom: 1.5rem; }
+  .card { background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 12px; padding: 1.25rem; width: 100%; max-width: 480px; margin-bottom: 1rem; }
+  .label { font-size: 12px; color: #888; margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.05em; }
+  .link-row { display: flex; gap: 8px; }
+  .link-box { flex: 1; background: #0f0f0f; border: 1px solid #333; border-radius: 8px; padding: 10px 12px; font-size: 13px; color: #ccc; font-family: monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  button { border: none; border-radius: 8px; padding: 10px 18px; font-size: 14px; cursor: pointer; font-weight: 500; }
+  .btn-copy { background: #2a2a2a; color: #fff; }
+  .btn-copy:hover { background: #333; }
+  .btn-start { background: #3b82f6; color: #fff; width: 100%; padding: 12px; font-size: 15px; }
+  .btn-start:hover { background: #2563eb; }
+  .btn-stop { background: #ef4444; color: #fff; width: 100%; padding: 12px; font-size: 15px; display: none; }
+  .status { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #888; margin-bottom: 12px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #555; }
+  .dot.live { background: #22c55e; animation: pulse 1.5s infinite; }
+  .dot.wait { background: #f59e0b; }
+  @keyframes pulse { 0%,100%{opacity:1}50%{opacity:0.3} }
+  video { width: 100%; border-radius: 8px; background: #000; display: none; aspect-ratio: 16/9; }
+  .msg { font-size: 13px; color: #666; text-align: center; padding: 2rem 0; }
+  #waiting-msg { font-size: 13px; color: #f59e0b; text-align: center; padding: 0.5rem; display: none; }
+</style>
+</head>
+<body>
+<h1>📱 แชร์จอของฉัน</h1>
+
+<div class="card">
+  <div class="label">ส่งลิ้งค์นี้ให้แม่กด</div>
+  <div class="link-row">
+    <div class="link-box" id="view-link">กำลังโหลด...</div>
+    <button class="btn-copy" onclick="copyLink()">คัดลอก</button>
+  </div>
+</div>
+
+<div class="card">
+  <div class="status">
+    <div class="dot" id="status-dot"></div>
+    <span id="status-text">รอการเชื่อมต่อ</span>
+  </div>
+  <video id="preview" autoplay muted playsinline></video>
+  <p class="msg" id="idle-msg">กดปุ่มด้านล่างเพื่อเริ่มแชร์จอ</p>
+  <p id="waiting-msg">⏳ รอให้แม่กด "อนุญาต"...</p>
+  <button class="btn-start" id="btn-start" onclick="startShare()">▶ เริ่มแชร์จอ</button>
+  <button class="btn-stop" id="btn-stop" onclick="stopShare()">■ หยุดแชร์</button>
+</div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const roomId = location.pathname.split('/').pop();
+const viewLink = `${location.origin}/view/${roomId}`;
+document.getElementById('view-link').textContent = viewLink;
+
+const socket = io();
+socket.emit('join-as-sender', roomId);
+
+let localStream = null;
+const peers = {}; // { receiverSocketId: RTCPeerConnection }
+
+function copyLink() {
+  navigator.clipboard.writeText(viewLink);
+  alert('คัดลอกแล้ว! ส่งให้แม่ได้เลย');
+}
+
+// ====== เมื่อมีคนเข้ามาดู ======
+socket.on('receiver-joined', async (receiverId) => {
+  setStatus('wait', 'รอการอนุญาต...');
+  document.getElementById('waiting-msg').style.display = 'block';
+});
+
+// ======  แม่อนุญาต → เริ่ม WebRTC ======
+socket.on('share-approved', async (receiverId) => {
+  document.getElementById('waiting-msg').style.display = 'none';
+  setStatus('live', 'กำลังแชร์อยู่');
+  if (localStream) await createOffer(receiverId);
+});
+
+socket.on('share-denied', () => {
+  setStatus('', 'แม่ปฏิเสธการแชร์จอ');
+  document.getElementById('waiting-msg').style.display = 'none';
+});
+
+// ====== WebRTC: รับ answer จาก receiver ======
+socket.on('answer', async ({ answer, from }) => {
+  const pc = peers[from];
+  if (pc) await pc.setRemoteDescription(new RTCSessionDescription(answer));
+});
+
+socket.on('ice-candidate', async ({ candidate, from }) => {
+  const pc = peers[from];
+  if (pc && candidate) await pc.addIceCandidate(new RTCIceCandidate(candidate));
+});
+
+socket.on('receiver-left', (id) => {
+  if (peers[id]) { peers[id].close(); delete peers[id]; }
+  setStatus('', 'ผู้ดูออกไปแล้ว');
+});
+
+// ====== เริ่มแชร์จอ ======
+async function startShare() {
+  try {
+    // ขอสิทธิ์แชร์จอจากเบราว์เซอร์
+    localStream = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: 15 },
+      audio: true
+    });
+
+    // แสดง preview
+    const video = document.getElementById('preview');
+    video.srcObject = localStream;
+    video.style.display = 'block';
+    document.getElementById('idle-msg').style.display = 'none';
+    document.getElementById('btn-start').style.display = 'none';
+    document.getElementById('btn-stop').style.display = 'block';
+    setStatus('wait', 'รอให้แม่เข้ามา...');
+
+    // เมื่อผู้ใช้หยุดแชร์จากเบราว์เซอร์โดยตรง
+    localStream.getVideoTracks()[0].onended = stopShare;
+  } catch (e) {
+    alert('ไม่สามารถแชร์จอได้: ' + e.message);
+  }
+}
+
+async function createOffer(receiverId) {
+  const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+  peers[receiverId] = pc;
+
+  localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+
+  pc.onicecandidate = ({ candidate }) => {
+    if (candidate) socket.emit('ice-candidate', { candidate, to: receiverId });
+  };
+
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  socket.emit('offer', { roomId, offer, to: receiverId });
+}
+
+function stopShare() {
+  localStream?.getTracks().forEach(t => t.stop());
+  localStream = null;
+  Object.values(peers).forEach(pc => pc.close());
+  for (const k in peers) delete peers[k];
+
+  document.getElementById('preview').style.display = 'none';
+  document.getElementById('preview').srcObject = null;
+  document.getElementById('idle-msg').style.display = 'block';
+  document.getElementById('btn-start').style.display = 'block';
+  document.getElementById('btn-stop').style.display = 'none';
+  setStatus('', 'รอการเชื่อมต่อ');
+}
+
+function setStatus(type, text) {
+  const dot = document.getElementById('status-dot');
+  dot.className = 'dot' + (type ? ' ' + type : '');
+  document.getElementById('status-text').textContent = text;
+}
+</script>
+</body>
+</html>
